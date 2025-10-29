@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # from zipfile import *
 import threading, queue, argparse, datetime, json, importlib, random, os, time, sys
+import requests
 from utils.fire import FireProx
+from utils.flareprox import FlareProx, FlareProxError, CloudflareManager
 import utils.utils as utils
 import utils.notify as notify
 
@@ -109,6 +111,15 @@ class CredMaster(object):
 		self.weekdaywarrior = args.weekday_warrior or config_dict.get("weekday_warrior")
 		self.color = args.color or config_dict.get("color")
 
+		# Proxy provider selection (aws or cloudflare)
+		self.proxy_provider = (args.proxy_provider or config_dict.get("proxy_provider") or "aws").lower()
+
+		# Cloudflare/FlareProx credentials (from CLI or config.json {"cloudflare":{...}})
+		cf_cfg = config_dict.get("cloudflare", {}) if isinstance(config_dict.get("cloudflare"), dict) else {}
+		self.cf_api_token = getattr(args, "cf_api_token", None) or cf_cfg.get("api_token")
+		self.cf_account_id = getattr(args, "cf_account_id", None) or cf_cfg.get("account_id")
+		self.cf_zone_id = getattr(args, "cf_zone_id", None) or cf_cfg.get("zone_id")
+
 		self.notify_obj = {
 			"slack_webhook" : args.slack_webhook or config_dict.get("slack_webhook"),
 			"pushover_token" : args.pushover_token or config_dict.get("pushover_token"),
@@ -155,27 +166,50 @@ class CredMaster(object):
 			self.log_entry(f"Useragent file {self.useragentfile} cannot be found")
 			sys.exit()
 
-		# AWS Key Handling
-		if self.session_token is not None and (self.secret_access_key is None or self.access_key is None):
-			self.log_entry("Session token requires access_key and secret_access_key")
-			sys.exit()
-		if self.profile_name is not None and (self.access_key is not None or self.secret_access_key is not None):
-			self.log_entry("Cannot use a passed profile and keys")
-			sys.exit()
-		if self.access_key is not None and self.secret_access_key is None:
-			self.log_entry("access_key requires secret_access_key")
-			sys.exit()
-		if self.access_key is None and self.secret_access_key is not None:
-			self.log_entry("secret_access_key requires access_key")
-			sys.exit()
-		if self.access_key is None and self.secret_access_key is None and self.session_token is None and self.profile_name is None:
-			self.log_entry("No FireProx access arguments settings configured, add access keys/session token or fill out config file")
+		# Provider-specific configuration handling
+		if self.proxy_provider == "aws":
+			# AWS Key Handling
+			if self.session_token is not None and (self.secret_access_key is None or self.access_key is None):
+				self.log_entry("Session token requires access_key and secret_access_key")
+				sys.exit()
+			if self.profile_name is not None and (self.access_key is not None or self.secret_access_key is not None):
+				self.log_entry("Cannot use a passed profile and keys")
+				sys.exit()
+			if self.access_key is not None and self.secret_access_key is None:
+				self.log_entry("access_key requires secret_access_key")
+				sys.exit()
+			if self.access_key is None and self.secret_access_key is not None:
+				self.log_entry("secret_access_key requires access_key")
+				sys.exit()
+			if self.access_key is None and self.secret_access_key is None and self.session_token is None and self.profile_name is None:
+				self.log_entry("No FireProx access arguments settings configured, add access keys/session token or fill out config file")
+				sys.exit()
+		elif self.proxy_provider == "cloudflare":
+			# FlareProx configuration handling
+			try:
+				self.flareprox = FlareProx()
+			except Exception as ex:
+				self.log_entry(f"Failed to initialize FlareProx: {ex}")
+				sys.exit()
+			# If not configured via its own config, try project config/CLI
+			if not self.flareprox.is_configured and self.cf_api_token and self.cf_account_id:
+				try:
+					self.flareprox.cloudflare = CloudflareManager(api_token=self.cf_api_token, account_id=self.cf_account_id, zone_id=self.cf_zone_id)
+				except Exception as ex:
+					self.log_entry(f"Failed to set Cloudflare credentials: {ex}")
+					sys.exit()
+			if not self.flareprox.is_configured:
+				self.log_entry("No Cloudflare credentials configured. Add {\"cloudflare\": {\"api_token\", \"account_id\"}} in config.json or use --cf_api_token/--cf_account_id")
+				sys.exit()
+		else:
+			self.log_entry(f"Invalid proxy provider: {self.proxy_provider}. Use 'aws' or 'cloudflare'.")
 			sys.exit()
 
-		# Region handling
-		if self.region is not None and self.region not in self.regions:
-			self.log_entry(f"Input region {self.region} not a supported AWS region, {self.regions}")
-			sys.exit()
+		# Region handling (AWS only)
+		if self.proxy_provider == "aws":
+			if self.region is not None and self.region not in self.regions:
+				self.log_entry(f"Input region {self.region} not a supported AWS region, {self.regions}")
+				sys.exit()
 
 		# Jitter handling
 		if self.jitter_min is not None and self.jitter is None:
@@ -230,7 +264,7 @@ class CredMaster(object):
 		##
 		pluginargs['thread_count'] = self.thread_count
 
-		self.start_time = datetime.datetime.utcnow()
+		self.start_time = datetime.datetime.now(datetime.timezone.utc)
 		self.log_entry(f"Execution started at: {self.start_time}")
 
 		# Check with plugin to make sure it has the data that it needs
@@ -279,7 +313,11 @@ class CredMaster(object):
 
 			# do test connection / fingerprint
 			useragent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:59.0) Gecko/20100101 Firefox/59.0"
-			connect_success, testconnect_output, pluginargs = validator.testconnect(pluginargs, self.args, self.apis[0], useragent)
+			# Add target_base_url for Cloudflare FlareProx
+			testconnect_pluginargs = pluginargs.copy()
+			if self.proxy_provider == "cloudflare" and "target_url" in self.apis[0]:
+				testconnect_pluginargs["target_base_url"] = self.apis[0]["target_url"]
+			connect_success, testconnect_output, pluginargs = validator.testconnect(testconnect_pluginargs, self.args, self.apis[0], useragent)
 			self.log_entry(testconnect_output)
 
 			if not connect_success:
@@ -322,7 +360,7 @@ class CredMaster(object):
 
 					self.weekdaywarrior = int(self.weekdaywarrior)
 					sleep_time = self.ww_calc_next_spray_delay(self.weekdaywarrior)
-					next_time = datetime.datetime.utcnow() + datetime.timedelta(hours=self.weekdaywarrior) + datetime.timedelta(minutes=sleep_time)
+					next_time = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=self.weekdaywarrior) + datetime.timedelta(minutes=sleep_time)
 					self.log_entry(f"Weekday Warrior: sleeping {sleep_time} minutes until {next_time.strftime('%H:%M')} on {spray_days[next_time.weekday()]} in UTC {self.weekdaywarrior}")
 					time.sleep(sleep_time*60)
 
@@ -342,19 +380,19 @@ class CredMaster(object):
 
 				if self.delay is None or len(passwords) == 1 or password == passwords[len(passwords)-1]:
 					if self.userpassfile != None:
-						self.log_entry(f"Completed spray with user-pass file {self.userpassfile} at {datetime.datetime.utcnow()}")
+						self.log_entry(f"Completed spray with user-pass file {self.userpassfile} at {datetime.datetime.now(datetime.timezone.utc)}")
 					elif self.userenum:
-						self.log_entry(f"Completed userenum at {datetime.datetime.utcnow()}")
+						self.log_entry(f"Completed userenum at {datetime.datetime.now(datetime.timezone.utc)}")
 					else:
-						self.log_entry(f"Completed spray with password {password} at {datetime.datetime.utcnow()}")
+						self.log_entry(f"Completed spray with password {password} at {datetime.datetime.now(datetime.timezone.utc)}")
 
 					notify.notify_update(f"Info: Spray complete.", self.notify_obj)
 					continue
 				elif count != self.passwordsperdelay:
-					self.log_entry(f"Completed spray with password {password} at {datetime.datetime.utcnow()}, moving on to next password...")
+					self.log_entry(f"Completed spray with password {password} at {datetime.datetime.now(datetime.timezone.utc)}, moving on to next password...")
 					continue
 				else:
-					self.log_entry(f"Completed spray with password {password} at {datetime.datetime.utcnow()}, sleeping for {self.delay} minutes before next password spray")
+					self.log_entry(f"Completed spray with password {password} at {datetime.datetime.now(datetime.timezone.utc)}, sleeping for {self.delay} minutes before next password spray")
 					self.log_entry(f"Valid credentials discovered: {len(self.results)}")
 					for success in self.results:
 						self.log_entry(f"Valid: {success['username']}:{success['password']}")
@@ -376,7 +414,7 @@ class CredMaster(object):
 				self.log_entry("Second KeyboardInterrupt detected, unable to clean up APIs :( try the --clean option")
 
 		# Capture duration
-		self.end_time = datetime.datetime.utcnow()
+		self.end_time = datetime.datetime.now(datetime.timezone.utc)
 		self.time_lapse = (self.end_time-self.start_time).total_seconds()
 
 		# Print stats
@@ -385,23 +423,53 @@ class CredMaster(object):
 
 	def load_apis(self, url, region=None):
 
-		if self.thread_count > len(self.regions):
-			self.log_entry("Thread count over maximum, reducing to 15")
-			self.thread_count = len(self.regions)
-
-		self.log_entry(f"Creating {self.thread_count} API Gateways for {url}")
-
 		self.apis = []
 
-		# slow but multithreading this causes errors in boto3 for some reason :(
-		for x in range(0,self.thread_count):
-			reg = self.regions[x]
-			if region is not None:
-				reg = region
-			self.apis.append(self.create_api(reg, url.strip()))
-			self.log_entry(f"Created API - Region: {reg} ID: ({self.apis[x]['api_gateway_id']}) - {self.apis[x]['proxy_url']} => {url}")
+		if self.proxy_provider == "aws":
+			if self.thread_count > len(self.regions):
+				self.log_entry("Thread count over maximum, reducing to 15")
+				self.thread_count = len(self.regions)
+
+			self.log_entry(f"Creating {self.thread_count} API Gateways for {url}")
+
+			# slow but multithreading this causes errors in boto3 for some reason :(
+			for x in range(0,self.thread_count):
+				reg = self.regions[x]
+				if region is not None:
+					reg = region
+				api = self.create_api(reg, url.strip())
+				self.apis.append(api)
+				self.log_entry(f"Created API - Region: {reg} ID: ({api['api_gateway_id']}) - {api['proxy_url']} => {url}")
+		elif self.proxy_provider == "cloudflare":
+			# For FlareProx, we don't have regional limits; keep thread_count as requested
+			self.log_entry(f"Creating {self.thread_count} FlareProx endpoints for {url}")
+
+			try:
+				results = self.flareprox.create_proxies(self.thread_count)
+			except FlareProxError as ex:
+				self.log_entry(f"Failed to create FlareProx endpoints: {ex}")
+				sys.exit()
+			except Exception as ex:
+				self.log_entry(f"Unexpected error creating FlareProx endpoints: {ex}")
+				sys.exit()
+
+			for created in results.get("created", []):
+				# For Cloudflare, use the worker base URL directly
+				# The base target URL will be passed via X-Target-Base-URL header
+				worker_base = created.get("url", "").rstrip('/')
+				target = url.strip()
+				proxy_url = worker_base  # Just use the base worker URL
+				self.apis.append({ 
+					"api_gateway_id" : created.get("id") or created.get("name"), 
+					"name": created.get("name"), 
+					"proxy_url" : proxy_url, 
+					"target_url": target,  # Store base target URL separately
+					"region" : "cloudflare" 
+				})
+				self.log_entry(f"Created Endpoint - Name: {created.get('name')} - {proxy_url} => {url}")
 
 
+	# FireProx helpers (AWS)
 	def create_api(self, region, url):
 
 		args, help_str = self.get_fireprox_args("create", region, url=url)
@@ -443,68 +511,140 @@ class CredMaster(object):
 
 	def list_apis(self):
 
-		for region in self.regions:
+		if self.proxy_provider == "aws":
+			for region in self.regions:
 
-			args, help_str = self.get_fireprox_args("list", region)
-			fp = FireProx(args, help_str)
-			active_apis = fp.list_api()
-			self.log_entry(f"Region: {region} - total APIs: {len(active_apis)}")
+				args, help_str = self.get_fireprox_args("list", region)
+				fp = FireProx(args, help_str)
+				active_apis = fp.list_api()
+				self.log_entry(f"Region: {region} - total APIs: {len(active_apis)}")
 
-			if len(active_apis) != 0:
-				for api in active_apis:
-					self.log_entry(f"API Info --  ID: {api['id']}, Name: {api['name']}, Created Date: {api['createdDate']}")
+				if len(active_apis) != 0:
+					for api in active_apis:
+						self.log_entry(f"API Info --  ID: {api['id']}, Name: {api['name']}, Created Date: {api['createdDate']}")
+		else:
+			try:
+				endpoints = self.flareprox.list_proxies()
+			except Exception as ex:
+				self.log_entry(f"Failed to list FlareProx endpoints: {ex}")
+				return
+
+			self.log_entry(f"Total FlareProx endpoints: {len(endpoints)}")
+			for ep in endpoints:
+				self.log_entry(f"Endpoint -- Name: {ep.get('name')}, URL: {ep.get('url')}, Created: {ep.get('created_at')}")
 
 
 	def destroy_single_api(self, api):
 
-		self.log_entry("Destroying single API, locating region...")
-		for region in self.regions:
+		if self.proxy_provider == "aws":
+			self.log_entry("Destroying single API, locating region...")
+			for region in self.regions:
 
-			args, help_str = self.get_fireprox_args("list", region)
-			fp = FireProx(args, help_str)
-			active_apis = fp.list_api()
+				args, help_str = self.get_fireprox_args("list", region)
+				fp = FireProx(args, help_str)
+				active_apis = fp.list_api()
 
-			for api1 in active_apis:
-				if api1["id"] == api:
-					self.log_entry(f"API found in region {region}, destroying...")
-					fp.delete_api(api)
+				for api1 in active_apis:
+					if api1["id"] == api:
+						self.log_entry(f"API found in region {region}, destroying...")
+						fp.delete_api(api)
+						sys.exit()
+
+				self.log_entry("API not found")
+		else:
+			self.log_entry("Destroying single FlareProx endpoint...")
+			try:
+				manager = self.flareprox.cloudflare
+				if not manager:
+					self.log_entry("No Cloudflare credentials configured. Provide config.json cloudflare settings or CLI flags")
 					sys.exit()
+				endpoints = manager.list_deployments()
+			except Exception as ex:
+				self.log_entry(f"Failed to retrieve endpoints: {ex}")
+				return
 
-			self.log_entry("API not found")
+			target = None
+			for ep in endpoints:
+				if ep.get("name") == api:
+					target = ep
+					break
+
+			if target is None:
+				self.log_entry("API not found")
+				return
+
+			try:
+				url = f"{manager.base_url}/accounts/{manager.account_id}/workers/scripts/{target['name']}"
+				resp = requests.delete(url, headers=manager.headers, timeout=30)
+				if resp.status_code in [200, 404]:
+					self.log_entry(f"Endpoint destroyed: {target['name']}")
+				else:
+					self.log_entry(f"Failed to destroy endpoint {target['name']}: {resp.status_code}")
+			except Exception as ex:
+				self.log_entry(f"Error destroying endpoint: {ex}")
 
 
 	def destroy_apis(self):
 
-		for api in self.apis:
+		if self.proxy_provider == "aws":
+			for api in self.apis:
 
-			args, help_str = self.get_fireprox_args("delete", api["region"], api_id = api["api_gateway_id"])
-			fp = FireProx(args, help_str)
-			self.log_entry(f"Destroying API ({args['api_id']}) in region {api['region']}")
-			fp.delete_api(args["api_id"])
+				args, help_str = self.get_fireprox_args("delete", api["region"], api_id = api["api_gateway_id"])
+				fp = FireProx(args, help_str)
+				self.log_entry(f"Destroying API ({args['api_id']}) in region {api['region']}")
+				fp.delete_api(args["api_id"])
+		else:
+			# Delete only the endpoints created in this run if possible; otherwise fall back silently
+			try:
+				manager = self.flareprox.cloudflare
+				if not manager:
+					self.log_entry("No Cloudflare credentials configured. Provide config.json cloudflare settings or CLI flags")
+					return
+				for api in getattr(self, 'apis', []):
+					name = api.get("name")
+					if not name:
+						continue
+					url = f"{manager.base_url}/accounts/{manager.account_id}/workers/scripts/{name}"
+					self.log_entry(f"Destroying endpoint ({name})")
+					try:
+						requests.delete(url, headers=manager.headers, timeout=30)
+					except Exception:
+						pass
+			except Exception:
+				# As a safety, do not blow up on cleanup
+				pass
 
 
 	def clear_all_apis(self):
 
-		self.log_entry("Clearing APIs for all regions")
-		clear_count = 0
+		if self.proxy_provider == "aws":
+			self.log_entry("Clearing APIs for all regions")
+			clear_count = 0
 
-		for region in self.regions:
+			for region in self.regions:
 
-			args, help_str = self.get_fireprox_args("list", region)
-			fp = FireProx(args, help_str)
-			active_apis = fp.list_api()
-			count = len(active_apis)
-			err = "skipping"
-			if count != 0:
-				err = "removing"
-			self.log_entry(f"Region: {region}, found {count} APIs configured, {err}")
+				args, help_str = self.get_fireprox_args("list", region)
+				fp = FireProx(args, help_str)
+				active_apis = fp.list_api()
+				count = len(active_apis)
+				err = "skipping"
+				if count != 0:
+					err = "removing"
+				self.log_entry(f"Region: {region}, found {count} APIs configured, {err}")
 
-			for api in active_apis:
-				if "fireprox" in api["name"]:
-					fp.delete_api(api["id"])
-					clear_count += 1
+				for api in active_apis:
+					if "fireprox" in api["name"]:
+						fp.delete_api(api["id"])
+						clear_count += 1
 
-		self.log_entry(f"APIs removed: {clear_count}")
+			self.log_entry(f"APIs removed: {clear_count}")
+		else:
+			self.log_entry("Clearing all FlareProx endpoints")
+			try:
+				self.flareprox.cleanup_all()
+				self.log_entry("Cleanup complete")
+			except Exception as ex:
+				self.log_entry(f"Cleanup failed: {ex}")
 
 
 	def spray_thread(self, api_key, api_dict, pluginargs):
@@ -535,7 +675,12 @@ class CredMaster(object):
 						self.jitter_min = 0
 					time.sleep(random.randint(self.jitter_min,self.jitter))
 
-				response = plugin_authentiate(api_dict["proxy_url"], cred["username"], cred["password"], cred["useragent"], pluginargs)
+				# Add target_base_url to pluginargs for Cloudflare FlareProx
+				pluginargs_with_target = pluginargs.copy()
+				if self.proxy_provider == "cloudflare" and "target_url" in api_dict:
+					pluginargs_with_target["target_base_url"] = api_dict["target_url"]
+
+				response = plugin_authentiate(api_dict["proxy_url"], cred["username"], cred["password"], cred["useragent"], pluginargs_with_target)
 
 				# if "debug" in response.keys():
 				# 	print(response["debug"])
@@ -629,7 +774,7 @@ class CredMaster(object):
 
 		spray_times = [8,12,14] # launch sprays at 7AM, 11AM and 3PM
 
-		now = datetime.datetime.utcnow() + datetime.timedelta(hours=offset)
+		now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=offset)
 		hour_cur = int(now.strftime("%H"))
 		minutes_cur = int(now.strftime("%M"))
 		day_cur = int(now.weekday())
@@ -675,7 +820,7 @@ class CredMaster(object):
 
 		self.lock.acquire()
 
-		ts = datetime.datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+		ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
 		print(f"[{ts}] {entry}")
 
 		if self.outfile is not None:
@@ -760,9 +905,19 @@ if __name__ == '__main__':
 	fp_args.add_argument('--session_token', type=str, default=None, help='AWS Session Token')
 
 	fpu_args = parser.add_argument_group(title='Fireprox Utility Options')
-	fpu_args.add_argument('--clean', default=False, action="store_true", help='Clean up all fireprox AWS APIs from every region, warning irreversible')
-	fpu_args.add_argument('--api_destroy', type=str, default=None, help='Destroy single API instance, by API ID')
-	fpu_args.add_argument('--api_list', default=False, action="store_true", help='List all fireprox APIs')
+	fpu_args.add_argument('--clean', default=False, action="store_true", help='Clean up all fireprox AWS APIs from every region or FlareProx endpoints, warning irreversible')
+	fpu_args.add_argument('--api_destroy', type=str, default=None, help='Destroy single API instance or FlareProx endpoint, by API ID or FlareProx endpoint name')
+	fpu_args.add_argument('--api_list', default=False, action="store_true", help='List all fireprox APIs or FlareProx endpoints')
+
+	# FlareProx Inputs (Cloudflare credentials)
+	cf_args = parser.add_argument_group(title='FlareProx Inputs')
+	cf_args.add_argument('--cf_api_token', type=str, default=None, help='Cloudflare API Token for Workers')
+	cf_args.add_argument('--cf_account_id', type=str, default=None, help='Cloudflare Account ID')
+	cf_args.add_argument('--cf_zone_id', type=str, default=None, help='Cloudflare Zone ID (optional)')
+
+	# Proxy Provider selection
+	provider_args = parser.add_argument_group(title='Proxy Provider')
+	provider_args.add_argument('--proxy_provider', choices=['aws','cloudflare'], default=None, help='Proxy backend to use (aws|cloudflare). Defaults to aws if not set')
 
 	args,pluginargs = parser.parse_known_args()
 

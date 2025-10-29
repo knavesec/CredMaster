@@ -36,5 +36,12 @@
   "access_key" : null,
   "secret_access_key" : null,
   "session_token" : null,
-  "profile_name" : null
+  "profile_name" : null,
+  "proxy_provider" : null,
+
+  "cloudflare": {
+    "api_token": null,
+    "account_id": null,
+    "zone_id": null
+  }
 }
